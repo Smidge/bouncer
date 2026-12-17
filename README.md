@@ -38,6 +38,8 @@ bouncer init                      # creates the key, an empty vault, the audit l
 bouncer serve &                   # or run it as a service, see below
 
 printf %s "$GITHUB_TOKEN" | bouncer set GITHUB_TOKEN --desc "GitHub PAT, repo scope" --tag work
+bouncer set app-env --file .env.production   # a whole .env file (type guessed from the name)
+bouncer set gcp-sa --file sa-key.json        # a JSON document
 bouncer ls
 bouncer get GITHUB_TOKEN --reason "list open PRs on the docs repo"
 bouncer log --tail 5
@@ -45,7 +47,7 @@ bouncer status                    # daemon state, audit head, sink health
 bouncer doctor                    # checks permissions and setup
 ```
 
-`set` reads the value from stdin and never from arguments. When stdin is a terminal it prompts with echo off, and Ctrl-C restores the terminal. One trailing newline is stripped unless you pass `--raw`.
+`set` reads the value from stdin, or from a file with `--file`, and never from arguments. When stdin is a terminal it prompts with echo off, and Ctrl-C restores the terminal. One trailing newline is stripped from strings and numbers unless you pass `--raw`. Secrets have a type: see [Secret types](#secret-types).
 
 ## Using it from an agent
 
@@ -55,7 +57,12 @@ Fetch a value:
 bouncer get GITHUB_TOKEN --reason "push the docs fix branch and open a PR"
 ```
 
-The value goes to stdout with no trailing newline (`-n` adds one), so `$(bouncer get ...)` works. The reason can also come from `BOUNCER_REASON`.
+The value goes to stdout with no trailing newline (`-n` adds one), so `$(bouncer get ...)` works. The reason can also come from `BOUNCER_REASON`. For an env or JSON secret, `--field` releases one variable or member instead of the whole file:
+
+```sh
+bouncer get app-env --field DATABASE_URL --reason "run the migration against staging"
+bouncer get gcp-sa --field client_email --reason "check which account the deploy uses"
+```
 
 Better, run the command with the secret in its environment and keep the value out of the transcript:
 
@@ -66,7 +73,22 @@ bouncer exec --reason "query staging db for the bug report" work/db-url=DATABASE
 
 `NAME` becomes an environment variable of the same name. Names that are not valid variable names are upper-cased with other characters turned into `_` (`work/db-url` becomes `WORK_DB_URL`), or you can choose one with `NAME=VAR`. Variable names must match `[A-Za-z_][A-Za-z0-9_]*`, and two secrets cannot map to the same variable.
 
-`exec` replaces every occurrence of a secret value in the child's stdout and stderr with `[REDACTED:<n>]`, where n is the secret's position on the command line, including values split across writes. Overlapping matches are merged into one marker. The marker never contains the secret's name. If a value is so short that it appears inside a marker (for example `1`), matches are removed without a marker. Stdout and stderr are redacted separately, so a value printed half to each is not caught. SIGINT, SIGTERM and SIGHUP sent to `bouncer exec` are forwarded to the child; Ctrl-C reaches the child directly. When the child exits, output from background processes that still hold its pipes is read for one more second, then `exec` returns the child's exit code.
+How a secret reaches the command depends on its [type](#secret-types):
+
+```sh
+# an env secret sets each of its variables
+bouncer exec --reason "run the app against staging" app-env -- npm start
+# :file writes the value to a private temp file and puts the path in the variable
+bouncer exec --reason "deploy the docs site" gcp-sa=GOOGLE_APPLICATION_CREDENTIALS:file -- gcloud app deploy
+```
+
+- `NAME` puts the value in one variable, except that an env secret sets every variable in it and a binary secret is always written to a file.
+- `NAME=VAR` puts the whole value in `VAR`, even for an env secret. A binary secret still goes to a file, and `VAR` gets its path.
+- `NAME:file` or `NAME=VAR:file` writes the value to a file and sets the variable to its path. The file is named after the secret's last path component, with `.json`, `.env`, `.md` or `.txt` added for those types when the name has no extension. It lives in a new directory with a random name and mode 0700 in `$XDG_RUNTIME_DIR` (or the temp directory), with mode 0600. When the command exits, each file is overwritten with zeros and the directory is removed. If `bouncer exec` itself is killed with SIGKILL, the files stay behind.
+- A variable set twice (two env secrets that share a variable, or an env secret and another spec) is an error, and the command does not run. Two names that map to the same variable name (`work/db` and `work.db`) are refused before anything is released, even if both are env secrets; choose a variable with `=VAR`, or rename one of them.
+- SIGINT, SIGTERM and SIGHUP that arrive while the files are being written stop `exec` before the command starts, and the files are removed.
+
+`exec` replaces every occurrence of a secret value in the child's stdout and stderr with `[REDACTED:<n>]`, where n is the secret's position on the command line, including values split across writes. For env and JSON secrets it also redacts, under the same n, each variable value and each JSON string value of 8 bytes or more. JSON strings are taken from the file's text, so every occurrence counts (repeated keys too), each as written in the file, decoded, and escaped the standard way; object keys are not redacted. `exec` refuses to run the command if a stored value no longer parses as its type. Shorter ones such as `DEBUG=1` are not redacted on their own, and longer harmless ones such as `"type": "service_account"` are. Overlapping matches are merged into one marker. The marker never contains the secret's name. If a value is so short that it appears inside a marker (for example `1`), matches are removed without a marker. Stdout and stderr are redacted separately, so a value printed half to each is not caught. SIGINT, SIGTERM and SIGHUP sent to `bouncer exec` are forwarded to the child; Ctrl-C reaches the child directly. When the child exits, output from background processes that still hold its pipes is read for one more second, then `exec` returns the child's exit code.
 
 ### Exit codes
 
@@ -92,9 +114,11 @@ Once `exec` has started the command, it returns the command's own exit code.
 Get credentials from `bouncer`, never from files, shell history or other projects.
 
 - Prefer `bouncer exec --reason "<why>" NAME -- <command>`, which puts the secret in the
-  command's environment and redacts it from the output.
-- If you need the value itself: `bouncer get NAME --reason "<why>"`.
-- `bouncer ls` lists the available names.
+  command's environment and redacts it from the output. An env secret sets all of its
+  variables; `NAME=VAR:file` writes the secret to a temp file and puts its path in VAR.
+- If you need the value itself: `bouncer get NAME --reason "<why>"`. For env and json
+  secrets, ask for just the part you need with `--field KEY`.
+- `bouncer ls` lists the available names and their types.
 - The reason is required and is logged with your session ID. Name the task, not the
   secret: "deploy docs site to staging", not "need token".
 - Do not print, echo or write secret values to files, commits or messages.
@@ -108,11 +132,12 @@ bouncer [--config FILE] [--socket PATH] <command>
 init                          create the key, an empty vault, the audit log and a config template
 keygen                        print a new random key (for key_credential / key_command setups)
 serve [--accept-vault-mismatch]
-get NAME --reason TEXT [-n]   print a secret
-exec --reason TEXT NAME[=ENV]... -- CMD [ARGS...]
-set NAME [--desc TEXT] [--tag TAG]... [--reason TEXT] [--raw]   (value from stdin)
+get NAME --reason TEXT [--field F] [--base64] [-n]   print a secret
+exec --reason TEXT NAME[=ENV][:file]... -- CMD [ARGS...]
+set NAME [--type TYPE] [--file PATH] [--desc TEXT] [--tag TAG]... [--reason TEXT] [--raw]
+                              (value from stdin, or from PATH)
 rm NAME [--reason TEXT]
-ls [--json]                   names and metadata, never values
+ls [--json]                   names, types and metadata, never values
 log [--since WHEN] [--thread ID] [--name NAME] [--tail N] [--json]
 status [--json]               daemon state, audit head, sink health
 verify-log [--expect-head SEQ:HASH] [--daemon]
@@ -123,6 +148,28 @@ paths                         print the paths in use
 ```
 
 `--since` takes `30m`, `2h`, `7d` or a UTC date or time prefix such as `2026-11-17` or `2026-11-17T09:30`. `--thread` matches any recorded context variable value. `log` and `ls` escape control characters, newlines and bidi overrides when printing, so a reason or description cannot fake log lines or send terminal escape sequences; `--json` prints the raw entries. All writes go through the daemon, which saves the vault and swaps it in memory, so there is nothing to reload.
+
+## Secret types
+
+Every secret has a type. `set --type TYPE` chooses it; `set --file PATH` guesses it from the file name when `--type` is not given; otherwise a new secret is a string, and a secret that is set again keeps its type. The daemon checks every value against its type before storing it, and its error messages give a line and column, never the value.
+
+| type | holds | checked on `set` | `exec` without `=VAR` or `:file` |
+|---|---|---|---|
+| `string` | a token, password or URL (the default) | nothing | one variable |
+| `number` | a number, kept exactly as written | optional sign, digits, optional fraction and exponent (`42`, `-1.5`, `6.02e23`) | one variable |
+| `json` | a JSON document (`.json`) | valid JSON | one variable |
+| `env` | a dotenv file (`.env`, `.env.*`, `*.env`) | the rules below; at least one variable | each variable in the file |
+| `markdown` | a Markdown document (`.md`, `.markdown`) | nothing | one variable |
+| `text` | any other text file (`.txt`, and other UTF-8 files given to `--file`) | nothing | one variable |
+| `binary` | bytes, such as a `.p12` keystore or a keytab (files given to `--file` that are not UTF-8) | at most 192 KiB | a file, always |
+
+Strings and numbers lose one trailing newline on `set` unless you pass `--raw`; the other types are stored byte for byte. When `set` reads stdin without `--type`, the daemon decides, because only it knows the existing secret's type. A binary secret is only replaced with `--type binary` or `--file`, so text that happens to be valid base64 is never taken for bytes. Binary values are strict base64 (padded, no line breaks) and not empty. Values of the other text types cannot be typed in at a prompt: pipe them in or use `--file`. Binary values are stored base64-encoded; `get` decodes them, refuses to write them to a terminal, and prints the base64 with `--base64`. `ls` shows each secret's type, and `ls --json` has it as `type`.
+
+`get --field F` releases one part of an env or json secret instead of the whole value. For env, F is a variable name. For json, F is a dotted path (`credentials.0.token`, where numbers index arrays) or a JSON Pointer (`/credentials/0/token`, for keys that contain dots). A JSON string comes back as its text, anything else as JSON. The field is recorded in the audit entry and given to the admission check. A field that does not exist answers "not found" (exit code 4); asking for a field of another type is a usage error (exit code 2).
+
+Env files follow the common dotenv rules: blank lines and `#` comments are skipped, `export ` before a name is allowed, spaces around `=` are allowed, unquoted values end at the line end or at a `#` after a space, `'single quotes'` are literal, and `"double quotes"` understand `\n`, `\r`, `\t`, `\"`, `\\` and `\$`. Quoted values can span lines. Nothing is interpolated, so `$OTHER` stays as written, and a variable set twice is an error.
+
+A daemon from before secret types ignores the new request fields, so `set --type`, `set --file` and `get --field` first check that the daemon lists `types` in its `status` (`features`), and refuse otherwise. A vault that holds any secret of a type other than string is written as format version 3, which such a daemon refuses to load, so it cannot drop the types on its next write. Going back to an older bouncer therefore means removing or re-storing those secrets as strings first.
 
 ## Deployment modes
 
@@ -344,9 +391,9 @@ In dedicated-user mode the attribution helper (see above) reads other users' pro
 
 ## Admission check
 
-With `[admission] enabled = true`, after the reason check passes, bouncer asks an LLM whether to release the secret. The model gets one JSON object: the operation, each secret's name, description and tags, the reason, the caller's uid, session ID, working directory, context values and process chain, and the last `history` requests from the same uid and session with their decisions. It must answer with exactly `{"decision": "allow" | "deny", "reasoning": "..."}`: a repeated key, any other key, or any other decision value is an error. The decision and reasoning go into the audit entry (`admission`), and the reasoning is shown to the requester on stderr (and in the JSON response).
+With `[admission] enabled = true`, after the reason check passes, bouncer asks an LLM whether to release the secret. The model gets one JSON object: the operation, each secret's name, type, description and tags, the field asked for (if any), the reason, the caller's uid, session ID, working directory, context values and process chain, and the last `history` requests from the same uid and session with their decisions. It must answer with exactly `{"decision": "allow" | "deny", "reasoning": "..."}`: a repeated key, any other key, or any other decision value is an error. The decision and reasoning go into the audit entry (`admission`), and the reasoning is shown to the requester on stderr (and in the JSON response).
 
-The decision is bound to the versions of the secrets it was made on (each secret records the vault generation that last wrote it). If a secret changes while the model decides, the request is decided again on the new version; if it changes again, the request is denied. With `cache_ttl_secs` above 0, a decision is reused only for the same uid, session, operation, reason, process chain (programs and argv, not pids) and the same versions, descriptions and tags of the same secrets, and any change to the vault clears the cache.
+The decision is bound to the versions of the secrets it was made on (each secret records the vault generation that last wrote it). If a secret changes while the model decides, the request is decided again on the new version; if it changes again, the request is denied. With `cache_ttl_secs` above 0, a decision is reused only for the same uid, session, operation, reason, field, process chain (programs and argv, not pids) and the same versions, types, descriptions and tags of the same secrets, and any change to the vault clears the cache.
 
 Everything the caller supplies is treated as untrusted data. It is sent only inside a JSON block between `<request_json>` tags, with `<` and `>` escaped so text in a reason cannot close the block, and the system prompt tells the model to ignore instructions in it and to treat such attempts as a reason to deny. Any other reply (extra text, extra keys, a refusal), an HTTP error or a timeout is handled by `on_error`, which defaults to deny.
 
@@ -377,6 +424,8 @@ The log is JSON Lines, one entry per `get`, `exec`, `set`, `rm` and `ls`, includ
 | `seq` | 1 for the first entry, then +1 per entry |
 | `log_id` | random, fixed for the life of the log |
 | `op` | `get`, `exec`, `set`, `rm`, `ls`, or a record type above |
+| `field` | `get --field`: the one field released |
+| `type` | `set`: the type stored |
 | `decision`, `why` | `allow` or `deny`, and the reason for a denial |
 | `result` | `ok`, `denied`, `not_found` or `error` |
 | `policy` | what decided: `require-reason`, `require-attribution`, `admission` or `admin` |
@@ -441,21 +490,21 @@ A new sink type implements the `Sink` trait in `src/sink/mod.rs` (`fingerprint`,
 - The generation counter goes up by one on every change and is recorded in the audit log, which is how a rolled-back vault is detected (see [Audit log](#audit-log)).
 - The key is 32 random bytes from the OS (`getrandom`), stored as 64 hex characters in a file (mode 0600 or 0400), an encrypted systemd credential, or wherever `key_command` gets it from. In memory it is wiped on drop.
 - The audit chain key is HMAC-SHA256(vault key, "bouncer audit chain v1"), so the vault key and the chain key are never used for the same thing.
-- Decrypted secrets, request and response buffers, the plaintext vault, keys and the cipher state, the environment blocks read for attribution, and the derived S3 signing keys are wiped when dropped (`zeroize`). Buffers inside serde_json and the TLS stack, old allocations left behind when a buffer grows, and kernel socket buffers are not, and a secret released to a client is copied into that client's memory.
+- Decrypted secrets, request and response buffers, the plaintext vault, keys and the cipher state, the environment blocks read for attribution, and the derived S3 signing keys are wiped when dropped (`zeroize`). Buffers inside serde_json and the TLS stack (including the JSON documents parsed for `get --field` and for `exec` redaction), old allocations left behind when a buffer grows, and kernel socket buffers are not, and a secret released to a client is copied into that client's memory.
 - The daemon disables core dumps (`RLIMIT_CORE=0`) and on Linux marks itself non-dumpable (`PR_SET_DUMPABLE=0`, which also stops same-uid `ptrace` and `/proc/<pid>/mem` reads). Keeping secrets out of swap is best effort: on Linux it locks its memory with `mlockall`; locking all future allocations needs a high `RLIMIT_MEMLOCK` (the system unit sets `LimitMEMLOCK=infinity`), with a low limit bouncer locks only what it has at start-up, and if `mlockall` fails it prints a warning and carries on. macOS has no working `mlockall` (its swap is encrypted by default); `deny_debugger = true` sets `PT_DENY_ATTACH`.
 
-Vault file layout (version 2):
+Vault file layout (version 2; version 3 is the same, and is written when any secret has a type other than string):
 
 ```text
 offset  size   field
 0       7      magic "BOUNCER"
-7       1      format version (2)
+7       1      format version (2 or 3)
 8       8      generation, u64 little-endian
 16      24     XChaCha20-Poly1305 nonce, random per write
 40      n+16   ciphertext and tag; associated data = bytes 0..16
 ```
 
-The plaintext is JSON: `{"secrets": {"NAME": {"value", "desc", "tags", "created", "updated", "rev"}}}`, where `rev` is the generation that last wrote the secret. Secret names and tags are 1 to 128 characters of `A-Z a-z 0-9 _ . - /`. Values are UTF-8 text of up to 256 KiB.
+The plaintext is JSON: `{"secrets": {"NAME": {"value", "type", "desc", "tags", "created", "updated", "rev"}}}`, where `rev` is the generation that last wrote the secret and `type` is left out for strings, so vaults from before secret types read unchanged. Secret names and tags are 1 to 128 characters of `A-Z a-z 0-9 _ . - /`. Values are UTF-8 text of up to 256 KiB; binary values are stored base64-encoded, so they can hold up to 192 KiB.
 
 ## Threat model
 
@@ -465,7 +514,7 @@ bouncer provides accountability, and in dedicated-user mode it keeps your agents
 - **Root bypasses everything,** in every mode.
 - **The reason is whatever the agent says.** bouncer records it. The optional admission model judges it, but a model can be persuaded.
 - **Attribution is advisory.** The peer uid and pid come from the kernel. Session variables come from process environments, which whoever starts a process controls, and a caller can exec into another program while it is attributed; see [Caller attribution](#caller-attribution).
-- **Released values are out of bouncer's hands.** `exec` redaction covers the child's stdout and stderr, only exact matches, each stream separately. It does not catch encoded or transformed values, or values the child writes to files or the network.
+- **Released values are out of bouncer's hands.** `exec` redaction covers the child's stdout and stderr, only exact matches, each stream separately. It does not catch encoded or transformed values, or values the child writes to files or the network. Files written for `:file` and binary secrets can be read by anything running as you while the command runs, and stay on disk if `bouncer exec` is killed with SIGKILL.
 - **The audit log is tamper-evident, not tamper-proof.** Without the key nobody can forge entries, and cutting the log back past a change is caught. Cutting off the last few reads is only caught against an anchored head or a sink. Anyone with the key can rewrite the whole log. Ship it to an Object Lock bucket if you need a copy the host cannot change.
 - **Argv is logged.** The chain records shortened argv of the caller and its ancestors. If a process was started with a secret on its command line, part of it can end up in the log.
 - **Memory.** Secrets live decrypted in the daemon's memory. Core dumps are off, memory is locked where possible (best effort, Linux only) and bouncer's own buffers are wiped on drop, but anyone who can read the daemon's memory (root, or its own uid on macOS) can read the secrets.

@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use crate::audit::{self, AuditLog, Entry, VaultState};
 use crate::config::{Config, FsyncMode};
 use crate::err;
+use crate::kind::{self, Kind};
 use crate::peer::{Attribution, Attributor, Caller, PeerCred};
 use crate::policy::{self, Decision, Policy, PolicyInput, SecretMeta, Verdict};
 use crate::proto::{
@@ -47,6 +48,7 @@ struct Meta {
     name: String,
     desc: Option<String>,
     tags: Vec<String>,
+    kind: Kind,
     rev: u64,
 }
 
@@ -55,7 +57,9 @@ enum Outcome {
     Missing(Vec<String>),
     /// A secret changed again after the decision was re-made.
     Changed,
-    Release(Vec<SecretValue>),
+    Release(Vec<SecretValue>, Vec<Kind>),
+    /// `get --field` on a secret without that field: (error code, message).
+    NoField(&'static str, String),
 }
 
 /// The size of a value's JSON encoding plus a newline, without making a copy of it.
@@ -861,6 +865,7 @@ impl Server {
     fn entry(&self, req: &Request, peer: PeerCred, at: &Attribution) -> Entry {
         let mut e = Entry::new(req.op.as_str(), &self.host);
         e.names = req.names.clone();
+        e.field = req.field.clone();
         e.reason = req.reason.trim().to_string();
         e.peer = Some(peer);
         e.attribution = Some(at.clone());
@@ -897,6 +902,7 @@ impl Server {
                     name: name.clone(),
                     desc: s.desc.clone(),
                     tags: s.tags.clone(),
+                    kind: s.kind,
                     updated: s.updated.clone(),
                 };
                 size += encoded_len(&item) + 1;
@@ -939,6 +945,7 @@ impl Server {
                             name: n.clone(),
                             desc: s.desc.clone(),
                             tags: s.tags.clone(),
+                            kind: s.kind,
                             rev: s.rev,
                         }),
                         None => missing.push(n.clone()),
@@ -954,6 +961,7 @@ impl Server {
                         name: &m.name,
                         desc: m.desc.as_deref(),
                         tags: &m.tags,
+                        kind: m.kind,
                         rev: m.rev,
                     })
                     .collect(),
@@ -963,6 +971,7 @@ impl Server {
                     thread: thread.as_deref(),
                 },
                 reason,
+                field: req.field.as_deref(),
             };
             let verdict = self.decide(&input, at, &metas, missing.is_empty());
             if verdict.decision != Decision::Allow {
@@ -972,18 +981,37 @@ impl Server {
                 break (verdict, Outcome::Missing(missing));
             }
             let v = self.vault.read().unwrap_or_else(|e| e.into_inner());
-            let values: Option<Vec<SecretValue>> = metas
+            let values: Option<Vec<(SecretValue, Kind)>> = metas
                 .iter()
                 .map(|m| {
                     v.secrets
                         .get(&m.name)
                         .filter(|s| s.rev == m.rev)
-                        .map(|s| SecretValue(s.value.clone()))
+                        .map(|s| (SecretValue(s.value.clone()), s.kind))
                 })
                 .collect();
             drop(v);
             match values {
-                Some(values) => break (verdict, Outcome::Release(values)),
+                Some(values) => match &req.field {
+                    // `validate` allows a field only with one name.
+                    Some(f) => {
+                        let (value, kind) = &values[0];
+                        let outcome = match kind::field(*kind, &value.0, f) {
+                            Ok((v, k)) => {
+                                Outcome::Release(vec![SecretValue(v.to_string())], vec![k])
+                            }
+                            Err(why) if matches!(kind, Kind::Env | Kind::Json) => {
+                                Outcome::NoField(E_NOT_FOUND, why)
+                            }
+                            Err(why) => Outcome::NoField(E_BAD_REQUEST, why),
+                        };
+                        break (verdict, outcome);
+                    }
+                    None => {
+                        let (values, kinds) = values.into_iter().unzip();
+                        break (verdict, Outcome::Release(values, kinds));
+                    }
+                },
                 None if !changed_twice => changed_twice = true,
                 None => break (verdict, Outcome::Changed),
             }
@@ -1016,14 +1044,25 @@ impl Server {
                 e.why = Some(why.into());
                 Response::fail(E_DENIED, why)
             }
-            Outcome::Release(values) => {
+            Outcome::Release(values, kinds) => {
                 e.decision = "allow";
                 e.result = "ok";
                 Response {
                     ok: true,
                     values,
+                    kinds,
                     ..Default::default()
                 }
+            }
+            Outcome::NoField(code, why) => {
+                e.decision = "allow";
+                e.result = if code == E_NOT_FOUND {
+                    "not_found"
+                } else {
+                    "error"
+                };
+                e.why = Some(why.clone());
+                Response::fail(code, format!("{}: {why}", req.names[0]))
             }
         };
         resp.reasoning = verdict.reasoning;
@@ -1131,6 +1170,7 @@ impl Server {
         }
         let _serial = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let name = &req.names[0];
+        let mut stored_kind = None;
         let mut next = self.vault.read().unwrap_or_else(|e| e.into_inner()).clone();
         let now = util::rfc3339_ms(util::now_ms());
         if req.op == Op::Rm {
@@ -1156,11 +1196,55 @@ impl Server {
             } else {
                 req.tags.clone()
             };
-            let value = req.value.as_ref().map(|v| v.0.clone()).unwrap_or_default();
+            // Without a type, a secret keeps the one it has (a new one is a string).
+            let kind = req.kind.or(old.map(|s| s.kind)).unwrap_or_default();
+            let mut value = req.value.as_ref().map(|v| v.0.clone()).unwrap_or_default();
+            if req.trim && kind.strips_newline() {
+                if value.ends_with("\r\n") {
+                    value.truncate(value.len() - 2);
+                } else if value.ends_with('\n') {
+                    value.pop();
+                }
+            }
+            let checked = if req.kind.is_none() && kind == Kind::Binary {
+                // Raw input meant as bytes could happen to be valid base64.
+                Err("a new value for a binary secret needs --type binary or --file".into())
+            } else if value.is_empty() {
+                Err("empty".into())
+            } else if value.len() > proto::MAX_VALUE {
+                Err(format!("larger than {} bytes", proto::MAX_VALUE))
+            } else {
+                Ok(())
+            };
+            let checked = checked
+                .and_then(|()| kind.validate(&value))
+                .and_then(|()| match kind {
+                    Kind::Binary => match kind::decode_base64(&value) {
+                        Some(b) if b.len() > proto::MAX_BINARY => Err(format!(
+                            "binary values are limited to {} bytes",
+                            proto::MAX_BINARY
+                        )),
+                        _ => Ok(()),
+                    },
+                    _ => Ok(()),
+                });
+            e.kind = Some(kind.as_str());
+            if let Err(why) = checked {
+                let why = format!("not stored: {why} ({name} is a {kind} secret)");
+                e.decision = "deny";
+                e.result = "error";
+                e.why = Some(why.clone());
+                return match self.append(e) {
+                    Ok(_) => Response::fail(E_BAD_REQUEST, why),
+                    Err(err) => Response::fail(E_AUDIT, format!("audit log write failed: {err}")),
+                };
+            }
+            stored_kind = Some(kind);
             next.secrets.insert(
                 name.clone(),
                 Secret {
                     value,
+                    kind,
                     desc,
                     tags,
                     created,
@@ -1241,6 +1325,7 @@ impl Server {
         *self.vault.write().unwrap_or_else(|e| e.into_inner()) = next;
         Response {
             ok: true,
+            kinds: stored_kind.into_iter().collect(),
             ..Default::default()
         }
     }
@@ -1291,6 +1376,7 @@ impl Server {
         };
         let status = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
+            "features": proto::FEATURES,
             "pid": std::process::id(),
             "uid": util::geteuid(),
             "started": self.started,
@@ -1390,12 +1476,24 @@ fn validate(req: &Request) -> Option<String> {
     if req.reason.chars().count() > MAX_REASON {
         return Some(format!("reason is longer than {MAX_REASON} characters"));
     }
+    if let Some(f) = &req.field {
+        if req.op != Op::Get || req.names.len() != 1 {
+            return Some("a field can only be asked for with get and one name".into());
+        }
+        if f.is_empty() || f.chars().count() > proto::MAX_FIELD {
+            return Some(format!("a field is 1 to {} characters", proto::MAX_FIELD));
+        }
+    }
+    if (req.kind.is_some() || req.trim) && req.op != Op::Set {
+        return Some("a type or trim can only be given with set".into());
+    }
     if req.op == Op::Set {
         let v = req.value.as_ref().map(|v| v.0.as_str()).unwrap_or("");
         if v.is_empty() {
             return Some("set needs a non-empty value".into());
         }
-        if v.len() > proto::MAX_VALUE {
+        // With `trim`, a trailing newline the daemon may still strip does not count.
+        if v.len() > proto::MAX_VALUE + if req.trim { 2 } else { 0 } {
             return Some(format!("values are limited to {} bytes", proto::MAX_VALUE));
         }
         if req.desc.as_deref().unwrap_or("").chars().count() > MAX_DESC {
@@ -1742,6 +1840,7 @@ pub(crate) mod tests {
             name,
             Secret {
                 value,
+                kind: Kind::String,
                 desc,
                 tags: vec![],
                 created: "t".into(),
@@ -1749,6 +1848,124 @@ pub(crate) mod tests {
                 rev,
             },
         );
+    }
+
+    #[test]
+    fn types_are_validated_kept_and_fields_released_alone() {
+        let t = TestServer::new("");
+        let set = |name: &str, value: &str, kind: Option<Kind>| {
+            let mut req = Request::new(Op::Set, vec![name.into()], String::new());
+            req.value = Some(SecretValue(value.into()));
+            req.kind = kind;
+            t.call(req)
+        };
+        let get_field = |name: &str, field: &str| {
+            let mut req = Request::new(Op::Get, vec![name.into()], "unit test of fields".into());
+            req.field = Some(field.into());
+            t.call(req)
+        };
+        // Invalid values are refused, logged with the type, and never quoted.
+        let r = set("SA", "{\"key\": s3cr3t-x}", Some(Kind::Json));
+        assert!(!r.ok && r.code.as_deref() == Some(E_BAD_REQUEST));
+        let msg = r.error.unwrap();
+        assert!(msg.contains("json") && !msg.contains("s3cr3t"), "{msg}");
+        let last = t.ops().pop().unwrap();
+        assert_eq!(
+            (last["op"].as_str(), last["result"].as_str()),
+            (Some("set"), Some("error"))
+        );
+        assert_eq!(last["type"], "json");
+        assert!(!last.to_string().contains("s3cr3t"));
+        assert!(!set("N", "12a", Some(Kind::Number)).ok);
+        assert!(!set("E", "not an env file", Some(Kind::Env)).ok);
+        assert!(!set("B", "!!", Some(Kind::Binary)).ok);
+
+        let doc = r#"{"type":"service_account","private_key":"pk-value","n":[1,2]}"#;
+        assert!(set("SA", doc, Some(Kind::Json)).ok);
+        let r = t.get("SA");
+        assert_eq!((r.values[0].0.as_str(), r.kinds[0]), (doc, Kind::Json));
+        // `trim` strips a newline only from strings and numbers, decided by the daemon.
+        let mut req = Request::new(Op::Set, vec!["T".into()], String::new());
+        req.value = Some(SecretValue("{}\n".into()));
+        req.kind = Some(Kind::Json);
+        req.trim = true;
+        assert_eq!(t.call(req).kinds, [Kind::Json]);
+        assert_eq!(t.get("T").values[0].0, "{}\n");
+        let mut req = Request::new(Op::Set, vec!["U".into()], String::new());
+        req.value = Some(SecretValue("plain\n".into()));
+        req.trim = true;
+        assert_eq!(t.call(req).kinds, [Kind::String]);
+        assert_eq!(t.get("U").values[0].0, "plain");
+        let mut req = Request::new(Op::Set, vec!["U".into()], String::new());
+        req.value = Some(SecretValue("\n".into()));
+        req.trim = true;
+        assert!(!t.call(req).ok, "empty after trimming");
+        // Rotating without a type keeps the type, and checks the new value against it.
+        assert!(!set("SA", "plain text", None).ok);
+        assert!(set("SA", r#"{"private_key":"pk-two"}"#, None).ok);
+        assert_eq!(t.get("SA").kinds[0], Kind::Json);
+
+        let r = get_field("SA", "private_key");
+        assert_eq!(
+            (r.values[0].0.as_str(), r.kinds[0]),
+            ("pk-two", Kind::String)
+        );
+        let last = t.ops().pop().unwrap();
+        assert_eq!(last["field"], "private_key");
+        let r = get_field("SA", "nope");
+        assert_eq!(r.code.as_deref(), Some(E_NOT_FOUND));
+        assert_eq!(t.ops().pop().unwrap()["result"], "not_found");
+
+        assert!(set("APP", "A=1\nDB_URL=postgres://u:p@h/db\n", Some(Kind::Env)).ok);
+        assert_eq!(
+            get_field("APP", "DB_URL").values[0].0,
+            "postgres://u:p@h/db"
+        );
+        assert!(set("PLAIN", "v", None).ok);
+        assert_eq!(get_field("PLAIN", "x").code.as_deref(), Some(E_BAD_REQUEST));
+
+        // Fields go with get and one name only; types with set only.
+        let mut req = Request::new(Op::Exec, vec!["APP".into()], "unit test of fields".into());
+        req.field = Some("A".into());
+        assert!(!t.call(req).ok);
+        let mut req = Request::new(Op::Get, vec!["APP".into()], "unit test of fields".into());
+        req.kind = Some(Kind::Env);
+        assert!(!t.call(req).ok);
+
+        let mut req = Request::new(Op::Ls, vec![], String::new());
+        req.after = None;
+        let list = t.call(req).list;
+        let kinds: Vec<_> = list.iter().map(|i| (i.name.as_str(), i.kind)).collect();
+        assert_eq!(
+            kinds,
+            [
+                ("APP", Kind::Env),
+                ("PLAIN", Kind::String),
+                ("SA", Kind::Json),
+                ("T", Kind::Json),
+                ("U", Kind::String)
+            ]
+        );
+        // Clients check for this before sending types or fields.
+        let st = t
+            .call(Request::new(Op::Status, vec![], String::new()))
+            .status
+            .unwrap();
+        assert!(
+            st["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f == proto::FEATURE_TYPES)
+        );
+        // Binary values are capped on their decoded size.
+        let big = crate::util::base64(&vec![7u8; proto::MAX_BINARY + 1]);
+        assert!(!set("BIG", &big, Some(Kind::Binary)).ok);
+        let ok = crate::util::base64(&vec![7u8; proto::MAX_BINARY]);
+        assert!(ok.len() <= proto::MAX_VALUE && set("BIN", &ok, Some(Kind::Binary)).ok);
+        // Without a type, raw input that happens to be base64 is not taken as bytes.
+        let r = set("BIN", "aGk=", None);
+        assert!(!r.ok && r.error.unwrap().contains("--type binary"));
     }
 
     #[test]

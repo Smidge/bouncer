@@ -1,20 +1,23 @@
 //! The encrypted vault file and its key.
 //!
-//! Vault file layout (version 2):
+//! Vault file layout (versions 2 and 3):
 //!
 //! ```text
 //! offset  size  field
 //! 0       7     magic "BOUNCER"
-//! 7       1     format version (2)
+//! 7       1     format version (2, or 3 when any secret has a type other than string)
 //! 8       8     generation, u64 little-endian; +1 on every saved change
 //! 16      24    XChaCha20-Poly1305 nonce (random per write)
 //! 40      n+16  ciphertext + Poly1305 tag; AAD = bytes 0..16
 //! ```
 //!
 //! Version 1 files (8-byte header, no generation) are still read, as generation 0, and are
-//! rewritten as version 2 on the next change.
+//! rewritten as version 2 on the next change. Version 3 has the same layout as version 2; it
+//! only marks that the payload holds secret types, so a daemon from before types refuses the
+//! file instead of loading it and dropping the types on its next write.
 //!
-//! The plaintext is JSON: `{"secrets": {"NAME": {"value", "desc", "tags", "created", "updated", "rev"}}}`.
+//! The plaintext is JSON: `{"secrets": {"NAME": {"value", "type", "desc", "tags", "created",
+//! "updated", "rev"}}}`. `type` is left out for strings, so older vaults read unchanged.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -28,10 +31,13 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::KeySource;
 use crate::err;
+use crate::kind::Kind;
 use crate::util::{self, Dir, Result, ctx};
 
 const MAGIC: &[u8; 7] = b"BOUNCER";
 const VERSION: u8 = 2;
+/// Written when any secret has a type other than string.
+const VERSION_TYPED: u8 = 3;
 const HEADER_LEN: usize = 16;
 const V1_HEADER_LEN: usize = 8;
 const NONCE_LEN: usize = 24;
@@ -43,6 +49,9 @@ pub type Key = Zeroizing<[u8; 32]>;
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Secret {
     pub value: String,
+    /// What the value holds (see `kind`). Binary values are stored base64-encoded.
+    #[serde(default, rename = "type", skip_serializing_if = "Kind::is_string")]
+    pub kind: Kind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desc: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -78,10 +87,10 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.-/".contains(&b))
 }
 
-fn header(generation: u64) -> [u8; HEADER_LEN] {
+fn header(version: u8, generation: u64) -> [u8; HEADER_LEN] {
     let mut h = [0u8; HEADER_LEN];
     h[..7].copy_from_slice(MAGIC);
-    h[7] = VERSION;
+    h[7] = version;
     h[8..].copy_from_slice(&generation.to_le_bytes());
     h
 }
@@ -95,7 +104,8 @@ impl Vault {
     pub fn encrypt_with_nonce(&self, key: &Key, nonce: &[u8; NONCE_LEN]) -> Result<Vec<u8>> {
         let plain =
             Zeroizing::new(serde_json::to_vec(self).map_err(|_| err!("cannot serialise vault"))?);
-        let h = header(self.generation);
+        let typed = self.secrets.values().any(|s| !s.kind.is_string());
+        let h = header(if typed { VERSION_TYPED } else { VERSION }, self.generation);
         let ct = XChaCha20Poly1305::new((&**key).into())
             .encrypt(
                 &XNonce::from(*nonce),
@@ -118,7 +128,7 @@ impl Vault {
         }
         let (hlen, generation) = match data[7] {
             1 => (V1_HEADER_LEN, 0),
-            2 if data.len() >= HEADER_LEN => (
+            VERSION | VERSION_TYPED if data.len() >= HEADER_LEN => (
                 HEADER_LEN,
                 u64::from_le_bytes(data[8..16].try_into().expect("length checked")),
             ),
@@ -315,6 +325,7 @@ mod tests {
             "A".into(),
             Secret {
                 value: "fake-value".into(),
+                kind: Kind::String,
                 desc: Some("d".into()),
                 tags: vec!["work".into()],
                 created: "t".into(),
@@ -392,6 +403,50 @@ mod tests {
             )
             .unwrap();
         assert_eq!(&out[40..], &expect[..]);
+    }
+
+    #[test]
+    fn secrets_without_a_type_are_strings() {
+        let key: Key = Zeroizing::new([4u8; 32]);
+        let mut h = b"BOUNCER\x02".to_vec();
+        h.extend_from_slice(&5u64.to_le_bytes());
+        let nonce = [1u8; 24];
+        let plain = br#"{"secrets":{"A":{"value":"v","created":"t","updated":"t","rev":5}}}"#;
+        let ct = XChaCha20Poly1305::new((&*key).into())
+            .encrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: plain,
+                    aad: &h,
+                },
+            )
+            .unwrap();
+        h.extend_from_slice(&nonce);
+        h.extend_from_slice(&ct);
+        let v = Vault::decrypt(&h, &key).unwrap();
+        assert_eq!(v.secrets["A"].kind, Kind::String);
+        // And they are written back without one.
+        let out = v.encrypt_with_nonce(&key, &nonce).unwrap();
+        assert_eq!(out[7], 2);
+        assert_eq!(out.len(), h.len());
+    }
+
+    #[test]
+    fn typed_vaults_are_version_3() {
+        let key: Key = Zeroizing::new([3u8; 32]);
+        let mut v = sample();
+        assert_eq!(v.encrypt(&key).unwrap()[7], 2);
+        v.secrets.get_mut("A").unwrap().kind = Kind::Json;
+        v.secrets.get_mut("A").unwrap().value = "{}".into();
+        let out = v.encrypt(&key).unwrap();
+        assert_eq!(out[7], 3);
+        let back = Vault::decrypt(&out, &key).unwrap();
+        assert_eq!((back.secrets["A"].kind, back.generation), (Kind::Json, 7));
+        // The version byte is authenticated like the rest of the header.
+        let mut t = out.clone();
+        t[7] = 2;
+        assert!(Vault::decrypt(&t, &key).is_err());
+        assert!(Vault::decrypt(&[b"BOUNCER\x04".as_slice(), &[0; 64]].concat(), &key).is_err());
     }
 
     #[test]

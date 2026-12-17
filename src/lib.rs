@@ -9,6 +9,7 @@ pub mod audit;
 pub mod checks;
 pub mod config;
 pub mod harden;
+pub mod kind;
 pub mod peer;
 pub mod policy;
 #[cfg(target_os = "linux")]

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
 use bouncer::config::{Config, KeySource};
+use bouncer::kind::{self, Kind, valid_env_name};
 use bouncer::proto::{self, CallError, Op, Request, Response, SecretValue};
 use bouncer::redact::Redactor;
 use bouncer::util::{self, Result, escape};
@@ -26,15 +27,22 @@ Commands:
   keygen                        Print a new random key (for key_credential / key_command setups)
   serve [--accept-vault-mismatch]
                                 Run the daemon (holds decrypted secrets in memory)
-  get NAME --reason TEXT [-n]   Print a secret to stdout (-n adds a trailing newline)
-  exec --reason TEXT NAME[=ENV]... -- CMD [ARGS...]
-                                Run CMD with secrets in its environment; secret values in
-                                its stdout/stderr are replaced with [REDACTED:<n>]
-  set NAME [--desc TEXT] [--tag TAG]... [--reason TEXT] [--raw]
-                                Store a secret read from stdin (one trailing newline is
-                                stripped unless --raw)
+  get NAME --reason TEXT [--field F] [--base64] [-n]
+                                Print a secret to stdout (-n adds a trailing newline);
+                                --field prints one variable of an env secret or one member
+                                of a json secret (a.b.0 or /a/b/0)
+  exec --reason TEXT NAME[=ENV][:file]... -- CMD [ARGS...]
+                                Run CMD with secrets in its environment (an env secret sets
+                                each of its variables; :file writes the value to a private
+                                temp file and sets ENV to its path); secret values in its
+                                stdout/stderr are replaced with [REDACTED:<n>]
+  set NAME [--type TYPE] [--file PATH] [--desc TEXT] [--tag TAG]... [--reason TEXT] [--raw]
+                                Store a secret read from stdin or PATH. TYPE is string
+                                (default), number, json, env, markdown, text or binary;
+                                --file guesses it from the file name. One trailing newline
+                                is stripped from strings and numbers unless --raw
   rm NAME [--reason TEXT]       Delete a secret
-  ls [--json]                   List secret names and metadata (never values)
+  ls [--json]                   List secret names, types and metadata (never values)
   log [--since WHEN] [--thread ID] [--name NAME] [--tail N] [--json]
                                 Show the local audit log (WHEN: 30m, 2h, 7d or 2026-11-17)
   status [--json]               Show the daemon's state, audit head and sink health
@@ -239,6 +247,19 @@ fn run(argv: Vec<OsString>) -> Result<i32> {
     }
 }
 
+const OLD_DAEMON: &str = "the daemon is older than this client and does not know secret types \
+     or fields; restart it with this version of bouncer";
+
+/// Whether the daemon lists `feature` in its status (an unaudited request).
+fn daemon_supports(cfg: &Config, feature: &str) -> std::result::Result<bool, i32> {
+    let resp = call(cfg, &Request::new(Op::Status, vec![], String::new()))?;
+    Ok(resp
+        .status
+        .as_ref()
+        .and_then(|s| s["features"].as_array())
+        .is_some_and(|f| f.iter().any(|x| x.as_str() == Some(feature))))
+}
+
 fn reason_from(flag: Option<String>) -> Option<String> {
     flag.or_else(|| std::env::var("BOUNCER_REASON").ok())
         .filter(|r| !r.trim().is_empty())
@@ -331,10 +352,15 @@ fn cmd_init(cfg: &Config) -> Result<i32> {
 
 fn cmd_get(cfg: &Config, mut args: Args) -> Result<i32> {
     let (mut name, mut reason, mut newline) = (None, None, false);
+    let (mut field, mut as_base64) = (None, false);
     while let Some(a) = args.next() {
         let a = a?;
         if let Some(v) = args.value(&a, &["--reason", "-r"]) {
             reason = Some(v?);
+        } else if let Some(v) = args.value(&a, &["--field"]) {
+            field = Some(v?);
+        } else if a == "--base64" {
+            as_base64 = true;
         } else if a == "-n" || a == "--newline" {
             newline = true;
         } else if a.starts_with('-') {
@@ -350,17 +376,46 @@ fn cmd_get(cfg: &Config, mut args: Args) -> Result<i32> {
         eprintln!("{NEED_REASON}");
         return Ok(EXIT_USAGE);
     };
-    let resp = match call(cfg, &Request::new(Op::Get, vec![name], reason)) {
+    // A daemon from before secret types would ignore the field and release everything.
+    if field.is_some() {
+        match daemon_supports(cfg, proto::FEATURE_TYPES) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("bouncer: {OLD_DAEMON}; nothing asked for");
+                return Ok(EXIT_ERROR);
+            }
+            Err(code) => return Ok(code),
+        }
+    }
+    let mut req = Request::new(Op::Get, vec![name.clone()], reason);
+    req.field = field;
+    let resp = match call(cfg, &req) {
         Ok(r) => r,
         Err(code) => return Ok(code),
     };
+    if req.field.is_some() && resp.kinds.is_empty() {
+        eprintln!("bouncer: {OLD_DAEMON}; it sent the whole secret, which is not printed");
+        return Ok(EXIT_ERROR);
+    }
+    let value = resp.values.first().map(|v| v.0.as_str()).unwrap_or("");
+    let kind = resp.kinds.first().copied().unwrap_or_default();
+    let bytes = match kind {
+        Kind::Binary if as_base64 => Zeroizing::new(value.as_bytes().to_vec()),
+        Kind::Binary if util::isatty(1) => {
+            eprintln!(
+                "bouncer: {} is binary; redirect stdout to a file, or pass --base64",
+                escape(&name)
+            );
+            return Ok(EXIT_USAGE);
+        }
+        Kind::Binary => kind
+            .bytes(value)
+            .ok_or_else(|| err!("the daemon sent a malformed binary value"))?,
+        _ if as_base64 => Zeroizing::new(util::base64(value.as_bytes()).into_bytes()),
+        _ => Zeroizing::new(value.as_bytes().to_vec()),
+    };
     let mut out = io::stdout().lock();
-    out.write_all(
-        resp.values
-            .first()
-            .map(|v| v.0.as_bytes())
-            .unwrap_or_default(),
-    )?;
+    out.write_all(&bytes)?;
     if newline {
         out.write_all(b"\n")?;
     }
@@ -389,21 +444,37 @@ fn env_name(name: &str) -> String {
     s
 }
 
-/// `[A-Za-z_][A-Za-z0-9_]*`
-fn valid_env_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .enumerate()
-            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+/// One `NAME[=VAR][:file]` argument of `exec`.
+#[derive(Debug, PartialEq)]
+struct Spec {
+    name: String,
+    var: String,
+    /// `=VAR` was given: the whole value goes into VAR, even for an env secret.
+    explicit: bool,
+    /// `:file`: write the value to a temp file and put its path in VAR.
+    file: bool,
 }
 
-/// Parses `NAME[=VAR]` specs; checks variable names and that no variable is used twice.
-fn exec_specs(raw: &[String]) -> std::result::Result<Vec<(String, String)>, String> {
-    let mut specs: Vec<(String, String)> = Vec::new();
+/// Parses `NAME[=VAR][:file]` specs; checks variable names and that no variable is used
+/// twice. (`:` cannot occur in secret or variable names.) This is checked before anything
+/// is released, so two secrets whose names map to the same variable are refused even when
+/// both turn out to be env secrets, which do not use it.
+fn exec_specs(raw: &[String]) -> std::result::Result<Vec<Spec>, String> {
+    let mut specs: Vec<Spec> = Vec::new();
     for a in raw {
-        let (name, var) = match a.split_once('=') {
-            Some((n, v)) => (n.to_string(), v.to_string()),
-            None => (a.clone(), env_name(a)),
+        let (a, file) = match a.rsplit_once(':') {
+            Some((rest, "file")) => (rest, true),
+            Some((_, other)) => {
+                return Err(format!(
+                    "unknown delivery `:{}` (the only one is :file)",
+                    escape(other)
+                ));
+            }
+            None => (a.as_str(), false),
+        };
+        let (name, var, explicit) = match a.split_once('=') {
+            Some((n, v)) => (n.to_string(), v.to_string(), true),
+            None => (a.to_string(), env_name(a), false),
         };
         if !valid_env_name(&var) {
             return Err(format!(
@@ -411,23 +482,200 @@ fn exec_specs(raw: &[String]) -> std::result::Result<Vec<(String, String)>, Stri
                 escape(&var)
             ));
         }
-        if let Some((other, _)) = specs.iter().find(|(_, v)| *v == var) {
-            if *other != name {
+        if let Some(other) = specs.iter().find(|s| s.var == var) {
+            if other.name != name {
                 return Err(format!(
                     "{} and {} would both set ${var}; pick names with NAME=VAR",
-                    escape(other),
+                    escape(&other.name),
                     escape(&name)
                 ));
             }
             return Err(format!("${var} is given twice"));
         }
-        specs.push((name, var));
+        specs.push(Spec {
+            name,
+            var,
+            explicit,
+            file,
+        });
     }
     Ok(specs)
 }
 
+/// A value for the child's environment: a secret, or the path of a temp file.
+enum EnvValue {
+    Secret(Zeroizing<String>),
+    Path(PathBuf),
+}
+
+impl EnvValue {
+    fn as_os_str(&self) -> &std::ffi::OsStr {
+        match self {
+            EnvValue::Secret(s) => s.as_str().as_ref(),
+            EnvValue::Path(p) => p.as_os_str(),
+        }
+    }
+}
+
+/// The child's environment variables from the secrets (in command-line order), and what to
+/// redact from its output: (bytes, 1-based position of the secret).
+type Delivery = (Vec<(String, EnvValue)>, Vec<(Zeroizing<Vec<u8>>, usize)>);
+
+/// Works out what `exec` puts in the child's environment. An env secret sets each of its
+/// variables (unless `=VAR` or `:file` was given); binary secrets and `:file` specs are
+/// written to files in `files`. A variable set twice is an error.
+fn exec_delivery(
+    specs: &[Spec],
+    values: &[SecretValue],
+    kinds: &[Kind],
+    files: &mut TempFiles,
+) -> Result<Delivery> {
+    let mut env: Vec<(String, EnvValue, usize)> = Vec::new();
+    let mut redact = Vec::new();
+    for (i, (spec, (value, kind))) in specs.iter().zip(values.iter().zip(kinds)).enumerate() {
+        let parts = kind::redaction_parts(*kind, &value.0)
+            .map_err(|e| err!("{}: {e}; not running the command", escape(&spec.name)))?;
+        for part in parts {
+            redact.push((part, i + 1));
+        }
+        if spec.file || kind.file_by_default() {
+            let bytes = kind
+                .bytes(&value.0)
+                .ok_or_else(|| err!("the daemon sent a malformed binary value"))?;
+            let path = files.write(&spec.name, *kind, &bytes)?;
+            env.push((spec.var.clone(), EnvValue::Path(path), i));
+        } else if *kind == Kind::Env && !spec.explicit {
+            let vars = kind::parse_env(&value.0)
+                .map_err(|e| err!("{} is not a valid env file: {e}", escape(&spec.name)))?;
+            for (k, v) in vars {
+                env.push((k, EnvValue::Secret(v), i));
+            }
+        } else {
+            env.push((
+                spec.var.clone(),
+                EnvValue::Secret(Zeroizing::new(value.0.clone())),
+                i,
+            ));
+        }
+    }
+    for (n, (var, _, i)) in env.iter().enumerate() {
+        if let Some((_, _, j)) = env[..n].iter().find(|(v, _, _)| v == var) {
+            let (a, b) = (&specs[*j].name, &specs[*i].name);
+            return Err(if a == b {
+                err!("{} sets ${var} twice", escape(a))
+            } else {
+                err!(
+                    "{} and {} would both set ${var}; pick names with NAME=VAR",
+                    escape(a),
+                    escape(b)
+                )
+            });
+        }
+    }
+    Ok((env.into_iter().map(|(k, v, _)| (k, v)).collect(), redact))
+}
+
+/// Files `exec` writes secrets to: one private directory (mode 0700, random name) in
+/// `$XDG_RUNTIME_DIR` or the temp directory, files of mode 0600. Each file's descriptor is
+/// kept (close-on-exec), so on drop the file the secret was written to is overwritten with
+/// zeros through it, whatever the command did with the names in the meantime; then the
+/// names are removed, and the directory if it is still the one created.
+#[derive(Default)]
+struct TempFiles {
+    dir: Option<util::Dir>,
+    files: Vec<(std::ffi::OsString, std::fs::File, usize)>,
+}
+
+impl TempFiles {
+    fn base() -> PathBuf {
+        match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+            Some(p) if p.is_absolute() && util::Dir::open(&p, true).is_ok() => p,
+            _ => std::env::temp_dir(),
+        }
+    }
+
+    fn dir(&mut self) -> Result<&util::Dir> {
+        if self.dir.is_none() {
+            use std::os::unix::fs::DirBuilderExt;
+            let path = Self::base().join(format!("bouncer-exec-{}", util::random_hex::<8>()?));
+            // Not recursive: fails if anything already has the name.
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .map_err(|e| err!("cannot create {}: {e}", path.display()))?;
+            self.dir = Some(util::Dir::open(&path, true)?);
+        }
+        Ok(self.dir.as_ref().expect("just set"))
+    }
+
+    /// The file name for a secret: its last path component (or `secret` if that is empty,
+    /// `.` or `..`), with an extension for its type if it has none, and a number in front
+    /// if an earlier file has the name.
+    fn file_name(&self, name: &str, kind: Kind) -> std::ffi::OsString {
+        let base = match name.rsplit('/').next() {
+            Some(b) if !matches!(b, "" | "." | "..") => b,
+            _ => "secret",
+        };
+        let base = match kind.extension() {
+            Some(ext) if !base.contains('.') => format!("{base}.{ext}"),
+            _ => base.to_string(),
+        };
+        let taken = |n: &std::ffi::OsString| self.files.iter().any(|(f, _, _)| f == n);
+        let mut candidate = std::ffi::OsString::from(&base);
+        let mut n = 1;
+        while taken(&candidate) {
+            n += 1;
+            candidate = format!("{n}-{base}").into();
+        }
+        candidate
+    }
+
+    /// Writes `bytes` to a new file named after the secret and returns its path.
+    fn write(&mut self, name: &str, kind: Kind, bytes: &[u8]) -> Result<PathBuf> {
+        let file_name = self.file_name(name, kind);
+        let dir = self.dir()?;
+        let path = dir.path().join(&file_name);
+        let mut f = dir
+            .create_excl(&file_name, 0o600)
+            .map_err(|e| err!("cannot create {}: {e}", path.display()))?;
+        let r = f.write_all(bytes);
+        self.files.push((file_name, f, bytes.len()));
+        r.map_err(|e| err!("cannot write {}: {e}", path.display()))?;
+        Ok(path)
+    }
+}
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        use std::io::{Seek, SeekFrom};
+        use std::os::unix::fs::MetadataExt;
+        let Some(dir) = self.dir.take() else {
+            return;
+        };
+        for (name, f, len) in &mut self.files {
+            if f.seek(SeekFrom::Start(0)).is_ok() {
+                let _ = f.write_all(&vec![0u8; *len]);
+                let _ = f.sync_data();
+            }
+            let _ = dir.unlink(name);
+        }
+        // Remove the directory only if the path still names the one created (the command
+        // may have moved it and put something else there).
+        let same = match (dir.metadata(), std::fs::symlink_metadata(dir.path())) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino() && b.is_dir(),
+            _ => false,
+        };
+        if same {
+            let _ = std::fs::remove_dir_all(dir.path());
+        }
+    }
+}
+
 /// The child's pid, for forwarding signals.
 static CHILD: AtomicI32 = AtomicI32::new(0);
+/// A signal that arrived before the child existed (while secrets were being written to
+/// files); `exec` then cleans up and stops instead of starting the command.
+static PENDING: AtomicI32 = AtomicI32::new(0);
 
 /// The pid that sent a signal; 0 when the kernel or the terminal generated it.
 #[cfg(target_os = "linux")]
@@ -444,6 +692,10 @@ unsafe fn sender(info: *const libc::siginfo_t) -> libc::pid_t {
 
 extern "C" fn forward_signal(sig: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
     let pid = CHILD.load(Ordering::Relaxed);
+    if pid <= 0 {
+        PENDING.store(sig, Ordering::Relaxed);
+        return;
+    }
     // Signals from the terminal (Ctrl-C) already reach the child through its process group;
     // forward only signals another process sent to us.
     // SAFETY: the kernel passes a valid siginfo; kill is async-signal-safe.
@@ -500,30 +752,46 @@ fn cmd_exec(cfg: &Config, mut args: Args) -> Result<i32> {
         eprintln!("{NEED_REASON}");
         return Ok(EXIT_USAGE);
     };
-    let names = specs.iter().map(|(n, _)| n.clone()).collect();
+    let names = specs.iter().map(|s| s.name.clone()).collect();
     let resp = match call(cfg, &Request::new(Op::Exec, names, reason)) {
         Ok(r) => r,
         Err(code) => return Ok(code),
     };
-    if resp.values.len() != specs.len() {
+    // Daemons from before secret types send no types: every value is a string.
+    let kinds = match resp.kinds.len() {
+        0 => vec![Kind::String; resp.values.len()],
+        _ => resp.kinds.clone(),
+    };
+    if resp.values.len() != specs.len() || kinds.len() != specs.len() {
         return Err(err!("daemon returned the wrong number of values"));
     }
+    // From here on SIGINT, SIGTERM and SIGHUP no longer kill us, so files written for the
+    // command are always cleaned up (only SIGKILL leaves them).
     install_forwarding();
+    let mut files = TempFiles::default();
+    let (env, redact) = exec_delivery(&specs, &resp.values, &kinds, &mut files)?;
+    let stopped = |sig: i32| {
+        eprintln!("bouncer: stopped by signal {sig} before running the command");
+        128 + sig
+    };
+    if let sig @ 1.. = PENDING.swap(0, Ordering::Relaxed) {
+        return Ok(stopped(sig));
+    }
     let mut child = Command::new(&cmd[0])
         .args(&cmd[1..])
-        .envs(
-            specs
-                .iter()
-                .zip(&resp.values)
-                .map(|((_, var), v)| (var, &v.0)),
-        )
+        .envs(env.iter().map(|(k, v)| (k, v.as_os_str())))
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| err!("cannot run {}: {e}", cmd[0].to_string_lossy()))?;
     CHILD.store(child.id() as i32, Ordering::Relaxed);
-    let values: Vec<SecretValue> = resp.values.clone();
+    // A signal that came in while the child was being started was not forwarded.
+    if let sig @ 1.. = PENDING.swap(0, Ordering::Relaxed) {
+        // SAFETY: kill on our own child's pid.
+        unsafe { libc::kill(child.id() as libc::pid_t, sig) };
+    }
+    drop(env);
     drop(resp);
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     for (pipe, is_err) in [
@@ -542,13 +810,12 @@ fn cmd_exec(cfg: &Config, mut args: Args) -> Result<i32> {
             true,
         ),
     ] {
-        let vals: Vec<Zeroizing<String>> =
-            values.iter().map(|v| Zeroizing::new(v.0.clone())).collect();
+        let parts: Vec<(Zeroizing<Vec<u8>>, usize)> = redact.clone();
         let tx = done_tx.clone();
         std::thread::spawn(move || {
-            let refs: Vec<&str> = vals.iter().map(|v| v.as_str()).collect();
+            let refs: Vec<(&[u8], usize)> = parts.iter().map(|(v, n)| (v.as_slice(), *n)).collect();
             if let Some(p) = pipe {
-                let r = Redactor::new(&refs);
+                let r = Redactor::with_positions(&refs);
                 let _ = if is_err {
                     r.copy(p, io::stderr())
                 } else {
@@ -559,7 +826,7 @@ fn cmd_exec(cfg: &Config, mut args: Args) -> Result<i32> {
         });
     }
     drop(done_tx);
-    drop(values);
+    drop(redact);
     let status = child.wait()?;
     CHILD.store(0, Ordering::Relaxed);
     let until = std::time::Instant::now() + DRAIN;
@@ -569,9 +836,93 @@ fn cmd_exec(cfg: &Config, mut args: Args) -> Result<i32> {
             break; // a background process still holds the pipe; stop waiting for it
         }
     }
+    drop(files);
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+}
+
+/// Reads a value for `set` from `file` or stdin and encodes it for `kind` (base64 for
+/// binary). One trailing newline is stripped from strings and numbers unless `raw`.
+/// Returns the value; its type (`kind`, or else the one the file name suggests, or text
+/// or binary for other files, or None for stdin, where the daemon keeps the secret's
+/// type); and whether stripping the newline was left to whoever knows that type.
+fn read_typed_value(
+    kind: Option<Kind>,
+    file: Option<&PathBuf>,
+    raw: bool,
+    name: &str,
+) -> Result<(SecretValue, Option<Kind>, bool)> {
+    let Some(path) = file else {
+        if util::isatty(0) && !kind.is_none_or(Kind::strips_newline) {
+            return Err(err!(
+                "a {} value is not typed in; pipe it in or pass --file PATH",
+                kind.unwrap_or_default()
+            ));
+        }
+        return Ok(match kind {
+            Some(Kind::Binary) => {
+                let bytes = read_limited(io::stdin(), proto::MAX_BINARY)?;
+                (SecretValue(util::base64(&bytes)), kind, false)
+            }
+            Some(k) => (read_value(raw || !k.strips_newline(), name)?, kind, false),
+            None => (read_value(true, name)?, None, !raw),
+        });
+    };
+    let f = std::fs::File::open(path).map_err(|e| err!("cannot open {}: {e}", path.display()))?;
+    // Room for a trailing newline that a string or number loses below.
+    let max = if kind == Some(Kind::Binary) {
+        proto::MAX_BINARY
+    } else {
+        proto::MAX_VALUE + 2
+    };
+    let bytes = read_limited(f, max).map_err(|e| err!("{}: {e}", path.display()))?;
+    let text = std::str::from_utf8(&bytes).ok();
+    let kind = match (kind.or_else(|| Kind::from_path(path)), text) {
+        (Some(Kind::Binary), _) | (None, None) => {
+            if bytes.len() > proto::MAX_BINARY {
+                return Err(err!(
+                    "binary values are limited to {} bytes",
+                    proto::MAX_BINARY
+                ));
+            }
+            return Ok((SecretValue(util::base64(&bytes)), Some(Kind::Binary), false));
+        }
+        (Some(k), Some(_)) => k,
+        (None, Some(_)) => Kind::Text,
+        (Some(k), None) => {
+            return Err(err!(
+                "{} is not UTF-8 text, so it cannot be stored as {k}; use --type binary",
+                path.display()
+            ));
+        }
+    };
+    let mut v = SecretValue(text.expect("checked above").to_string());
+    if !raw && kind.strips_newline() {
+        strip_newline(&mut v.0);
+    }
+    if v.0.len() > proto::MAX_VALUE {
+        return Err(err!("values are limited to {} bytes", proto::MAX_VALUE));
+    }
+    Ok((v, Some(kind), false))
+}
+
+/// Reads at most `max` bytes; more is an error.
+fn read_limited(r: impl Read, max: usize) -> Result<Zeroizing<Vec<u8>>> {
+    let mut buf = Zeroizing::new(Vec::new());
+    r.take(max as u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() > max {
+        return Err(err!("values are limited to {max} bytes"));
+    }
+    Ok(buf)
+}
+
+fn strip_newline(s: &mut String) {
+    if s.ends_with("\r\n") {
+        s.truncate(s.len() - 2);
+    } else if s.ends_with('\n') {
+        s.pop();
+    }
 }
 
 fn read_value(raw: bool, name: &str) -> Result<SecretValue> {
@@ -594,11 +945,7 @@ fn read_value(raw: bool, name: &str) -> Result<SecretValue> {
     let s = std::str::from_utf8(&buf).map_err(|_| err!("the value must be UTF-8 text"))?;
     let mut v = SecretValue(s.to_string());
     if !raw {
-        if v.0.ends_with("\r\n") {
-            v.0.truncate(v.0.len() - 2);
-        } else if v.0.ends_with('\n') {
-            v.0.pop();
-        }
+        strip_newline(&mut v.0);
     }
     if v.0.len() > proto::MAX_VALUE {
         return Err(err!("values are limited to {} bytes", proto::MAX_VALUE));
@@ -608,9 +955,25 @@ fn read_value(raw: bool, name: &str) -> Result<SecretValue> {
 
 fn cmd_set(cfg: &Config, mut args: Args) -> Result<i32> {
     let (mut name, mut desc, mut reason, mut tags, mut raw) = (None, None, None, vec![], false);
+    let (mut kind, mut file) = (None, None);
     while let Some(a) = args.next() {
         let a = a?;
-        if let Some(v) = args.value(&a, &["--desc", "-d"]) {
+        if let Some(v) = args.value(&a, &["--type"]) {
+            let v = v?;
+            match Kind::parse(&v) {
+                Some(k) => kind = Some(k),
+                None => {
+                    let all: Vec<&str> = Kind::ALL.iter().map(|k| k.as_str()).collect();
+                    return usage_err(format!(
+                        "unknown type `{}` (one of {})",
+                        escape(&v),
+                        all.join(", ")
+                    ));
+                }
+            }
+        } else if let Some(v) = args.value(&a, &["--file", "-f"]) {
+            file = Some(PathBuf::from(v?));
+        } else if let Some(v) = args.value(&a, &["--desc", "-d"]) {
             desc = Some(v?);
         } else if let Some(v) = args.value(&a, &["--tag", "-t"]) {
             tags.push(v?);
@@ -622,12 +985,15 @@ fn cmd_set(cfg: &Config, mut args: Args) -> Result<i32> {
             return usage_err(format!("unknown option `{}`", escape(&a)));
         } else if name.replace(a).is_some() {
             return usage_err(
-                "set takes one name; the value is read from stdin, never from arguments",
+                "set takes one name; the value is read from stdin or --file, never from arguments",
             );
         }
     }
     let Some(name) = name else {
-        return usage_err("usage: printf %s VALUE | bouncer set NAME [--desc TEXT] [--tag TAG]");
+        return usage_err(
+            "usage: printf %s VALUE | bouncer set NAME [--type TYPE] [--desc TEXT] [--tag TAG], \
+             or bouncer set NAME --file PATH",
+        );
     };
     let reason = reason_from(reason);
     if cfg.require_write_reason && reason.is_none() {
@@ -636,17 +1002,42 @@ fn cmd_set(cfg: &Config, mut args: Args) -> Result<i32> {
         );
         return Ok(EXIT_USAGE);
     }
-    let value = read_value(raw, &name)?;
-    if value.0.is_empty() {
+    // A daemon from before secret types would ignore the type and store a string.
+    let typed = match daemon_supports(cfg, proto::FEATURE_TYPES) {
+        Ok(t) => t,
+        Err(code) => return Ok(code),
+    };
+    if !typed && (kind.is_some() || file.is_some()) {
+        eprintln!("bouncer: {OLD_DAEMON}; nothing stored");
+        return Ok(EXIT_ERROR);
+    }
+    let (mut value, kind, defer_trim) = read_typed_value(kind, file.as_ref(), raw, &name)?;
+    if defer_trim && !typed {
+        strip_newline(&mut value.0); // what such a daemon's clients always did
+    }
+    if value.0.is_empty() || (defer_trim && matches!(value.0.as_str(), "\n" | "\r\n")) {
         return usage_err("empty value; nothing stored");
+    }
+    // Checked here for a quick answer; the daemon checks again (and knows an existing
+    // secret's type when none was given).
+    if let Some(k) = kind
+        && let Err(e) = k.validate(&value.0)
+    {
+        eprintln!("bouncer: not stored: {e}");
+        return Ok(EXIT_USAGE);
     }
     let mut req = Request::new(Op::Set, vec![name.clone()], reason.unwrap_or_default());
     req.value = Some(value);
+    req.kind = kind;
+    req.trim = defer_trim && typed;
     req.desc = desc;
     req.tags = tags;
     match call(cfg, &req) {
-        Ok(_) => {
-            eprintln!("stored {}", escape(&name));
+        Ok(resp) => {
+            match resp.kinds.first() {
+                Some(k) => eprintln!("stored {} ({k})", escape(&name)),
+                None => eprintln!("stored {}", escape(&name)),
+            }
             Ok(0)
         }
         Err(code) => Ok(code),
@@ -722,12 +1113,13 @@ fn cmd_ls(cfg: &Config, mut args: Args) -> Result<i32> {
         } else {
             format!("[{}] ", escape(&i.tags.join(",")))
         };
-        writeln!(
-            out,
-            "{:width$}  {tags}{}",
+        let line = format!(
+            "{:width$}  {:8}  {tags}{}",
             escape(&i.name),
+            i.kind.as_str(),
             escape(i.desc.as_deref().unwrap_or(""))
-        )?;
+        );
+        writeln!(out, "{}", line.trim_end())?;
     }
     Ok(0)
 }
@@ -1111,19 +1503,150 @@ mod tests {
         );
     }
 
+    fn spec(name: &str, var: &str, explicit: bool, file: bool) -> Spec {
+        Spec {
+            name: name.into(),
+            var: var.into(),
+            explicit,
+            file,
+        }
+    }
+
     #[test]
     fn exec_spec_validation() {
         let s = |v: &[&str]| exec_specs(&v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
         assert_eq!(
-            s(&["A", "b/c=X"]).unwrap(),
-            vec![("A".into(), "A".into()), ("b/c".into(), "X".into())]
+            s(&[
+                "A",
+                "b/c=X",
+                "sa:file",
+                "k/sa=GOOGLE_APPLICATION_CREDENTIALS:file"
+            ])
+            .unwrap(),
+            vec![
+                spec("A", "A", false, false),
+                spec("b/c", "X", true, false),
+                spec("sa", "sa", false, true),
+                spec("k/sa", "GOOGLE_APPLICATION_CREDENTIALS", true, true),
+            ]
         );
+        assert!(s(&["A:env"]).unwrap_err().contains(":file"));
+        assert!(s(&["A=X:"]).is_err());
         assert!(s(&["A=1BAD"]).is_err());
         assert!(s(&["A="]).is_err());
         assert!(s(&["A=X Y"]).is_err());
-        // work/db and work.db both map to WORK_DB.
+        // work/db and work.db both map to WORK_DB: refused before anything is released.
         assert!(s(&["work/db", "work.db"]).unwrap_err().contains("WORK_DB"));
         assert!(s(&["A=X", "B=X"]).is_err());
+    }
+
+    #[test]
+    fn exec_delivers_by_type() {
+        let specs = exec_specs(
+            &["APP", "SA=SA_JSON", "SA2=CREDS:file", "CERT", "TOK"]
+                .iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let values: Vec<SecretValue> = [
+            "DB_URL=postgres://x\nDEBUG=1\n",
+            r#"{"k":"v"}"#,
+            r#"{"k":"v2"}"#,
+            "AAEC",
+            "tok-value",
+        ]
+        .iter()
+        .map(|v| SecretValue(v.to_string()))
+        .collect();
+        let kinds = [
+            Kind::Env,
+            Kind::Json,
+            Kind::Json,
+            Kind::Binary,
+            Kind::String,
+        ];
+        let mut files = TempFiles::default();
+        let (env, redact) = exec_delivery(&specs, &values, &kinds, &mut files).unwrap();
+        let get = |k: &str| {
+            env.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.as_os_str().to_string_lossy().into_owned())
+        };
+        assert_eq!(get("DB_URL").unwrap(), "postgres://x");
+        assert_eq!(get("DEBUG").unwrap(), "1");
+        assert_eq!(get("APP"), None);
+        assert_eq!(get("SA_JSON").unwrap(), r#"{"k":"v"}"#);
+        assert_eq!(get("TOK").unwrap(), "tok-value");
+        let creds = PathBuf::from(get("CREDS").unwrap());
+        assert!(creds.ends_with("SA2.json"));
+        assert_eq!(std::fs::read_to_string(&creds).unwrap(), r#"{"k":"v2"}"#);
+        let cert = PathBuf::from(get("CERT").unwrap());
+        assert_eq!(std::fs::read(&cert).unwrap(), [0u8, 1, 2]);
+        use std::os::unix::fs::PermissionsExt;
+        let dir = creds.parent().unwrap().to_path_buf();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&cert).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Env values of 8+ bytes are redacted on their own, with their secret's position.
+        assert!(
+            redact
+                .iter()
+                .any(|(v, n)| v.as_slice() == b"postgres://x" && *n == 1)
+        );
+        assert!(!redact.iter().any(|(v, _)| v.as_slice() == b"1"));
+        assert!(
+            redact
+                .iter()
+                .any(|(v, n)| v.as_slice() == [0u8, 1, 2] && *n == 4)
+        );
+        drop(files);
+        assert!(!dir.exists(), "temp files are removed");
+
+        // Names that are not usable file names fall back to `secret`; repeats get numbers.
+        let t = TempFiles::default();
+        assert_eq!(t.file_name("a/", Kind::Text), "secret.txt");
+        assert_eq!(t.file_name("a/..", Kind::Binary), "secret");
+        assert_eq!(t.file_name("x/cert.p12", Kind::Binary), "cert.p12");
+        let mut t = TempFiles::default();
+        let a = t.write("a/sa", Kind::Json, b"{}").unwrap();
+        let b = t.write("b/sa", Kind::Json, b"{}").unwrap();
+        let c = t.write("c/sa", Kind::Json, b"{}").unwrap();
+        assert!(a.ends_with("sa.json") && b.ends_with("2-sa.json") && c.ends_with("3-sa.json"));
+        // If the command swaps a file for a link to something else, cleanup wipes the file
+        // it was given, never the other one.
+        // (Next to the exec directory: hard links cannot cross file systems.)
+        let outside = a
+            .parent()
+            .and_then(|d| d.parent())
+            .unwrap()
+            .join(format!("bnc-outside-{}", std::process::id()));
+        std::fs::write(&outside, b"keep me").unwrap();
+        std::fs::remove_file(&a).unwrap();
+        std::fs::hard_link(&outside, &a).unwrap();
+        drop(t);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep me");
+        assert!(!a.parent().unwrap().exists());
+        std::fs::remove_file(&outside).unwrap();
+
+        // A variable set by an env secret and by another spec is refused.
+        let specs = exec_specs(&["APP".to_string(), "X=DEBUG".to_string()]).unwrap();
+        let values = [SecretValue("DEBUG=1".into()), SecretValue("y".into())];
+        let e = exec_delivery(
+            &specs,
+            &values,
+            &[Kind::Env, Kind::String],
+            &mut TempFiles::default(),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(e.contains("$DEBUG"), "{e}");
     }
 
     #[test]
