@@ -1599,11 +1599,27 @@ pub(crate) mod tests {
             self.srv.as_ref().expect("the server is running")
         }
 
-        /// Stops the daemon (releasing the store lock) and starts it again.
+        /// Stops the daemon (releasing the store lock) and starts it again. The old server's
+        /// threads may hold it for a moment after it is dropped (more so on a loaded
+        /// machine), so a busy store is retried for a while; other errors are returned.
         pub(crate) fn restart(&mut self) -> Result<()> {
             self.srv = None;
-            self.srv = Some(start(self.cfg.clone())?);
-            Ok(())
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match start(self.cfg.clone()) {
+                    Ok(srv) => {
+                        self.srv = Some(srv);
+                        return Ok(());
+                    }
+                    Err(e)
+                        if e.0.contains("another bouncer process")
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(20))
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         }
 
         pub(crate) fn call(&self, req: Request) -> Response {
