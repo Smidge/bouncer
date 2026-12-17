@@ -17,7 +17,28 @@ use zeroize::{Zeroize, Zeroizing};
 pub struct Redactor {
     /// (value, marker), longest value first.
     patterns: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>,
+    /// The patterns as a byte trie, so finding the longest match at a position is one walk
+    /// however many patterns there are (a structured secret can bring tens of thousands).
+    trie: Vec<Node>,
     pending: Zeroizing<Vec<u8>>,
+}
+
+/// A trie node: edges sorted by byte, and the pattern that ends here, if any.
+#[derive(Default)]
+struct Node {
+    edges: Vec<(u8, u32)>,
+    end: Option<u32>,
+}
+
+impl Drop for Redactor {
+    fn drop(&mut self) {
+        // The edges spell out the secrets.
+        for n in &mut self.trie {
+            for e in &mut n.edges {
+                e.0.zeroize();
+            }
+        }
+    }
 }
 
 enum Hit {
@@ -30,21 +51,34 @@ enum Hit {
 impl Redactor {
     /// `values[i]` is reported as `[REDACTED:i+1]`.
     pub fn new(values: &[&str]) -> Redactor {
-        let mut patterns: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)> = values
+        let v: Vec<(&[u8], usize)> = values
             .iter()
             .enumerate()
-            .filter(|(_, v)| !v.is_empty())
-            .map(|(i, v)| {
+            .map(|(i, v)| (v.as_bytes(), i + 1))
+            .collect();
+        Redactor::with_positions(&v)
+    }
+
+    /// Each `(bytes, n)` is reported as `[REDACTED:n]`; several patterns may share an n
+    /// (the parts of one structured secret).
+    pub fn with_positions(values: &[(&[u8], usize)]) -> Redactor {
+        let mut patterns: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)> = values
+            .iter()
+            .filter(|(v, _)| !v.is_empty())
+            .map(|(v, n)| {
                 (
-                    Zeroizing::new(v.as_bytes().to_vec()),
-                    format!("[REDACTED:{}]", i + 1).into_bytes(),
+                    Zeroizing::new(v.to_vec()),
+                    format!("[REDACTED:{n}]").into_bytes(),
                 )
             })
             .collect();
+        // Few distinct markers (one per position), so this is linear in the patterns.
+        let markers: std::collections::BTreeSet<Vec<u8>> =
+            patterns.iter().map(|(_, m)| m.clone()).collect();
         let unsafe_marker = patterns.iter().any(|(v, _)| {
-            patterns
+            markers
                 .iter()
-                .any(|(_, m)| m.windows(v.len()).any(|w| w == &v[..]))
+                .any(|m| m.windows(v.len()).any(|w| w == &v[..]))
         });
         if unsafe_marker {
             for p in &mut patterns {
@@ -52,23 +86,47 @@ impl Redactor {
             }
         }
         patterns.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
+        let mut trie = vec![Node::default()];
+        for (i, (p, _)) in patterns.iter().enumerate() {
+            let mut n = 0usize;
+            for &b in p.iter() {
+                n = match trie[n].edges.binary_search_by_key(&b, |e| e.0) {
+                    Ok(k) => trie[n].edges[k].1 as usize,
+                    Err(k) => {
+                        let next = trie.len();
+                        trie[n].edges.insert(k, (b, next as u32));
+                        trie.push(Node::default());
+                        next
+                    }
+                };
+            }
+            // Equal patterns: the first keeps its marker.
+            trie[n].end.get_or_insert(i as u32);
+        }
         Redactor {
             patterns,
+            trie,
             pending: Zeroizing::new(Vec::new()),
         }
     }
 
+    /// The longest pattern `at` starts with, or `Partial` when more input could still make
+    /// a longer pattern match (`at` is a proper prefix of one), or None.
     fn hit(&self, at: &[u8], eof: bool) -> Hit {
-        for (i, (p, _)) in self.patterns.iter().enumerate() {
-            if at.len() >= p.len() {
-                if at.starts_with(p) {
-                    return Hit::Full(i);
-                }
-            } else if !eof && p.starts_with(at) {
-                return Hit::Partial;
+        let (mut n, mut best) = (0usize, None);
+        for &b in at {
+            match self.trie[n].edges.binary_search_by_key(&b, |e| e.0) {
+                Ok(k) => n = self.trie[n].edges[k].1 as usize,
+                Err(_) => return best.map_or(Hit::None, Hit::Full),
+            }
+            if let Some(p) = self.trie[n].end {
+                best = Some(p as usize);
             }
         }
-        Hit::None
+        if !eof && !self.trie[n].edges.is_empty() {
+            return Hit::Partial;
+        }
+        best.map_or(Hit::None, Hit::Full)
     }
 
     /// Processes `data` and writes everything that can be decided to `out`.
@@ -197,6 +255,28 @@ mod tests {
         assert_eq!(out, "a  b  c");
         let out = run(&["1"], &[b"x1y"]);
         assert_eq!(out, "xy");
+    }
+
+    #[test]
+    fn many_patterns_stay_fast() {
+        // A large env or JSON secret brings tens of thousands of parts.
+        let parts: Vec<String> = (0..30_000).map(|i| format!("fake-part-{i:08}")).collect();
+        let v: Vec<(&[u8], usize)> = parts.iter().map(|p| (p.as_bytes(), 1)).collect();
+        let t = std::time::Instant::now();
+        let mut r = Redactor::with_positions(&v);
+        let mut out = Vec::new();
+        let line = b"some ordinary output fake-part-00012345 and more\n".repeat(20_000);
+        r.feed(&line, &mut out).unwrap();
+        r.finish(&mut out).unwrap();
+        assert_eq!(
+            out.windows(12).filter(|w| w == b"[REDACTED:1]").count(),
+            20_000
+        );
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            t.elapsed()
+        );
     }
 
     #[test]

@@ -9,14 +9,20 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::err;
+use crate::kind::Kind;
 use crate::util::Result;
 
 /// Largest request line for anything but `set`.
 pub const MAX_FRAME: usize = 64 * 1024;
 /// Largest `set` request line (a value of `MAX_VALUE` bytes, JSON-escaped, fits).
 pub const MAX_SET_FRAME: usize = 2 * 1024 * 1024;
-/// Largest secret value.
+/// Largest secret value, as stored (binary values are stored base64-encoded, so they can
+/// hold `MAX_BINARY` bytes).
 pub const MAX_VALUE: usize = 256 * 1024;
+/// Largest binary value, in bytes.
+pub const MAX_BINARY: usize = MAX_VALUE / 4 * 3;
+/// Longest `field` selector, in characters.
+pub const MAX_FIELD: usize = 256;
 /// Largest response line (e.g. `exec` with several values).
 pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 /// Secret names per request. With names of at most 128 characters this keeps every
@@ -28,6 +34,13 @@ pub const MAX_REASON: usize = 1000;
 pub const MAX_DESC: usize = 500;
 /// Tags per secret.
 pub const MAX_TAGS: usize = 16;
+/// What this daemon understands beyond the original protocol, listed by `status` as
+/// `features`. A daemon from before a feature ignores the request fields it adds, so
+/// clients check for it before relying on them.
+pub const FEATURES: &[&str] = &[FEATURE_TYPES];
+/// Secret types: `type` and `trim` on `set`, `field` on `get`, `types` in answers.
+pub const FEATURE_TYPES: &str = "types";
+
 /// Most names in one `ls` answer; the rest come in further pages.
 pub const LS_PAGE: usize = 1000;
 
@@ -79,6 +92,16 @@ pub struct Request {
     pub desc: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// `set`: the value's type. None keeps the existing secret's type (string for a new one).
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    /// `set`: strip one trailing newline if the secret's type is string or number. Lets a
+    /// client that does not know an existing secret's type leave the decision to the daemon.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trim: bool,
+    /// `get`: release only this field of an env or json secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
     /// `verify`: an anchored head, `SEQ:HASH`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_head: Option<String>,
@@ -113,6 +136,9 @@ impl Request {
             value: None,
             desc: None,
             tags: Vec::new(),
+            kind: None,
+            trim: false,
+            field: None,
             expect_head: None,
             after: None,
         }
@@ -126,6 +152,8 @@ pub struct ListItem {
     pub desc: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, rename = "type")]
+    pub kind: Kind,
     pub updated: String,
 }
 
@@ -147,6 +175,10 @@ pub struct Response {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<SecretValue>,
+    /// The type of each value in `values`, or for `set` the type stored (absent from
+    /// older daemons: all strings).
+    #[serde(default, rename = "types", skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<Kind>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub list: Vec<ListItem>,
     /// `ls`: there are more names; ask again with `after` set to this.

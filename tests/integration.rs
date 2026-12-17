@@ -221,7 +221,7 @@ fn get_set_rm_ls_and_reason_rules() {
 
     let ls = env.run(&["ls"], None, &[]);
     assert!(
-        stdout(&ls).contains("API_TOKEN  [work] test token"),
+        stdout(&ls).contains("API_TOKEN  string    [work] test token"),
         "{}",
         stdout(&ls)
     );
@@ -423,6 +423,152 @@ fn exec_redacts_validates_and_passes_exit_code() {
         t.elapsed() < Duration::from_secs(10),
         "exec waited for a background process"
     );
+}
+
+#[test]
+fn typed_secrets_from_files_fields_and_exec() {
+    let env = Env::start("");
+    let files = env.dir.join("files");
+    fs::create_dir(&files).unwrap();
+    let write = |name: &str, data: &[u8]| {
+        let p = files.join(name);
+        fs::write(&p, data).unwrap();
+        p.to_str().unwrap().to_string()
+    };
+    let dotenv = write(
+        ".env.production",
+        b"# app config\nexport DB_URL=\"postgres://u:fake-db-pass-123@h/db\"\nDEBUG=1\n",
+    );
+    let sa = write(
+        "sa.json",
+        b"{\"type\":\"service_account\",\"private_key\":\"fake-pk-line1\\nline2\"}\n",
+    );
+    let notes = write("notes.md", b"# Runbook\n\nfake-md-secret-777\n");
+    let p12 = write("cert.p12", &[0u8, 159, 146, 150, 255, 10]);
+    let set_file = |name: &str, path: &str, extra: &[&str]| {
+        let mut args = vec!["set", name, "--file", path];
+        args.extend_from_slice(extra);
+        let out = env.run(&args, None, &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        stderr(&out)
+    };
+    assert!(set_file("app", &dotenv, &[]).contains("stored app (env)"));
+    assert!(set_file("sa", &sa, &[]).contains("(json)"));
+    assert!(set_file("notes", &notes, &[]).contains("(markdown)"));
+    assert!(set_file("cert", &p12, &[]).contains("(binary)"));
+    let out = env.run(&["set", "port", "--type", "number"], Some("8080\n"), &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // Invalid values are refused before anything is stored, without quoting them.
+    let out = env.run(
+        &["set", "port", "--type", "number"],
+        Some("fake-not-a-number"),
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        !stderr(&out).contains("fake-not-a-number"),
+        "{}",
+        stderr(&out)
+    );
+    let out = env.run(&["set", "bad", "--type", "json"], Some("{fake-bad"), &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("not valid JSON"), "{}", stderr(&out));
+    let out = env.run(&["set", "x", "--type", "yaml"], Some("a"), &[]);
+    assert_eq!(out.status.code(), Some(2));
+
+    let ls = stdout(&env.run(&["ls"], None, &[]));
+    for line in [
+        "app    env",
+        "cert   binary",
+        "notes  markdown",
+        "port   number",
+        "sa     json",
+    ] {
+        assert!(ls.contains(line), "{ls}");
+    }
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout(&env.run(&["ls", "--json"], None, &[]))).unwrap();
+    assert_eq!(json[0]["type"], "env");
+
+    // Files come back byte for byte; strings and numbers lose one trailing newline.
+    let get = |args: &[&str]| {
+        let mut a = vec!["get", "--reason", "integration test of types"];
+        a.extend_from_slice(args);
+        env.run(&a, None, &[])
+    };
+    assert_eq!(get(&["app"]).stdout, fs::read(&dotenv).unwrap());
+    assert_eq!(get(&["notes"]).stdout, fs::read(&notes).unwrap());
+    assert_eq!(get(&["cert"]).stdout, fs::read(&p12).unwrap());
+    assert_eq!(stdout(&get(&["cert", "--base64"])), "AJ+Slv8K");
+    assert_eq!(stdout(&get(&["port"])), "8080");
+
+    // Fields: one variable or member, recorded in the log.
+    let out = get(&["app", "--field", "DB_URL"]);
+    assert_eq!(stdout(&out), "postgres://u:fake-db-pass-123@h/db");
+    let e = env.log_entries().pop().unwrap();
+    assert_eq!(
+        (e["field"].as_str(), e["result"].as_str()),
+        (Some("DB_URL"), Some("ok"))
+    );
+    assert_eq!(
+        stdout(&get(&["sa", "--field", "private_key"])),
+        "fake-pk-line1\nline2"
+    );
+    assert_eq!(get(&["sa", "--field", "nope"]).status.code(), Some(4));
+    assert_eq!(get(&["notes", "--field", "x"]).status.code(), Some(2));
+
+    // exec: an env secret sets each variable; :file and binary secrets become private files
+    // that are gone afterwards; field values are redacted with their secret's position.
+    let script = "echo \"db=$DB_URL debug=$DEBUG\"; \
+                  echo \"sa=$(cat \"$GOOGLE_APPLICATION_CREDENTIALS\" | head -c 30)\"; \
+                  echo \"cert=$(wc -c < \"$cert\" | tr -d ' ')\"; \
+                  echo \"$GOOGLE_APPLICATION_CREDENTIALS\" > \"$OUT\"; \
+                  stat -c %a \"$cert\" 2>/dev/null || stat -f %Lp \"$cert\"";
+    let marker = files.join("paths");
+    let out = env.run(
+        &[
+            "exec",
+            "--reason",
+            "integration test of typed exec",
+            "app",
+            "sa=GOOGLE_APPLICATION_CREDENTIALS:file",
+            "cert",
+            "--",
+            "sh",
+            "-c",
+            script,
+        ],
+        None,
+        &[("OUT", marker.to_str().unwrap())],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let o = stdout(&out);
+    assert!(o.contains("db=[REDACTED:1] debug=1"), "{o}");
+    // JSON strings of 8+ bytes are redacted on their own, even harmless ones.
+    assert!(o.contains("sa={\"type\":\"[REDACTED:2]\",\"pri"), "{o}");
+    assert!(o.contains("cert=6\n600"), "{o}");
+    assert!(!o.contains("fake-db-pass"), "{o}");
+    let path = fs::read_to_string(&marker).unwrap();
+    let path = PathBuf::from(path.trim());
+    assert!(path.ends_with("sa.json"), "{}", path.display());
+    assert!(!path.exists() && !path.parent().unwrap().exists());
+    // `=VAR` puts a whole env file in one variable.
+    let out = env.run(
+        &[
+            "exec",
+            "--reason",
+            "integration test of typed exec",
+            "app=ALL",
+            "--",
+            "sh",
+            "-c",
+            "printf %s \"$ALL\" | wc -l",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(stdout(&out).trim(), "3");
 }
 
 #[test]

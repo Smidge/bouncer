@@ -2,6 +2,7 @@
 //! admission model (`admission::Admission`), which is also a `Policy`.
 
 use crate::audit::AdmissionRecord;
+use crate::kind::Kind;
 use crate::peer::{Attribution, PeerCred};
 use crate::proto::Op;
 
@@ -10,6 +11,7 @@ pub struct SecretMeta<'a> {
     pub name: &'a str,
     pub desc: Option<&'a str>,
     pub tags: &'a [String],
+    pub kind: Kind,
     /// The version decided on (`vault::Secret::rev`). The daemon only releases the value if
     /// the secret still has this version afterwards.
     pub rev: u64,
@@ -28,6 +30,8 @@ pub struct PolicyInput<'a> {
     pub secrets: Vec<SecretMeta<'a>>,
     pub caller: Caller<'a>,
     pub reason: &'a str,
+    /// `get --field`: only this field of the (single) secret is released.
+    pub field: Option<&'a str>,
 }
 
 /// A policy's verdict. Non-exhaustive so an `Ask` (human approval) variant can be added later.
@@ -118,6 +122,7 @@ mod tests {
                 name: "X",
                 desc: None,
                 tags: &[],
+                kind: Kind::String,
                 rev: 1,
             }],
             caller: Caller {
@@ -130,6 +135,7 @@ mod tests {
                 thread: None,
             },
             reason,
+            field: None,
         }
     }
 

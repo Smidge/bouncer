@@ -72,6 +72,12 @@ pub struct Entry {
     pub op: &'static str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
+    /// `get --field`: the one field released.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// `set`: the type stored.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub reason: String,
     /// allow or deny (empty for records such as start/abort).
